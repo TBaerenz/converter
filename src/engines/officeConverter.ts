@@ -17,6 +17,7 @@ interface ZetaInstance {
     writeFile: (path: string, data: Uint8Array) => void;
     readFile: (path: string) => Uint8Array;
     unlink: (path: string) => void;
+    mkdir?: (path: string) => void;
   };
   thrPort: {
     postMessage: (msg: unknown) => void;
@@ -334,6 +335,8 @@ async function convertOfficeFallbackToPdf(
   };
 }
 
+const ZETA_TOTAL_BYTES = 53 * 1024 * 1024; // soffice.wasm (~36 MB) + soffice.data (~16 MB) + soffice.js
+
 async function ensureZetaOffice(
   onProgress: (p: ConversionProgress) => void,
   abortSignal: AbortSignal
@@ -343,15 +346,25 @@ async function ensureZetaOffice(
   if (zetaPromise) return zetaPromise;
 
   onProgress({
-    percent: 12,
+    percent: 4,
     stage: 'loading-engine',
     engineName: 'LibreOffice WASM (ZetaJS)',
     loadedBytes: 0,
-    totalBytes: 48 * 1024 * 1024,
+    totalBytes: ZETA_TOTAL_BYTES,
     message: 'WASM-Engine (LibreOffice / ZetaJS) wird einmalig in den Browser-Cache geladen…',
   });
 
   zetaPromise = new Promise<ZetaInstance>((resolve, reject) => {
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      zetaPromise = null;
+      reject(new DOMException('Download durch Nutzer abgebrochen.', 'AbortError'));
+    };
+    abortSignal.addEventListener('abort', onAbort, { once: true });
+
     const init = async () => {
       try {
         if (!document.getElementById('qtcanvas')) {
@@ -362,6 +375,8 @@ async function ensureZetaOffice(
         }
 
         const { ZetaHelperMain } = await import('zetajs/zetaHelper.js');
+        if (abortSignal.aborted) return;
+
         const customBase = (import.meta.env.VITE_ZETAOFFICE_URL as string | undefined) || '';
         const wasmPkg = customBase ? `url:${customBase}` : 'free';
         const workerPath = `${import.meta.env.BASE_URL}zeta-pdf-worker.js`;
@@ -372,23 +387,52 @@ async function ensureZetaOffice(
           blockPageScroll: false,
         });
 
+        const mod = (zHM as unknown as { Module: { setStatus?: (s: string) => void } }).Module;
+        if (mod) {
+          mod.setStatus = (status: string) => {
+            if (settled || !status) return;
+            const match = status.match(/\((\d+)\/(\d+)\)/);
+            if (match) {
+              const loaded = Number(match[1]);
+              const total = Number(match[2]) || ZETA_TOTAL_BYTES;
+              const pct = Math.min(95, Math.max(5, Math.round((loaded / total) * 90)));
+              onProgress({
+                percent: pct,
+                stage: 'loading-engine',
+                engineName: 'LibreOffice WASM (ZetaJS)',
+                loadedBytes: loaded,
+                totalBytes: total,
+                message: 'Lade LibreOffice WASM-Laufzeit einmalig in den Browser-Cache…',
+              });
+            }
+          };
+        }
+
         const timeout = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          abortSignal.removeEventListener('abort', onAbort);
           zetaPromise = null;
-          reject(
-            new Error(
-              'Zeitüberschreitung beim Laden der LibreOffice WASM-Engine. Prüfe deine Netzwerkverbindung.'
-            )
-          );
-        }, 90000);
+          reject(new Error('Zeitüberschreitung beim Laden der LibreOffice WASM-Engine.'));
+        }, 45000);
 
         zHM.start(() => {
           const prevHandler = zHM.thrPort.onmessage;
           zHM.thrPort.onmessage = (e: MessageEvent) => {
             if (e.data?.cmd === 'worker_ready') {
+              if (settled) return;
+              settled = true;
               clearTimeout(timeout);
+              abortSignal.removeEventListener('abort', onAbort);
               markWasmEngineLoaded('LibreOffice WASM (ZetaJS)');
+              const fs = (zHM as unknown as { FS: ZetaInstance['FS'] }).FS;
+              try {
+                fs.mkdir?.('/tmp');
+              } catch {
+                // /tmp existiert bereits
+              }
               resolve({
-                FS: (zHM as unknown as { FS: ZetaInstance['FS'] }).FS,
+                FS: fs,
                 thrPort: zHM.thrPort,
               });
             } else if (prevHandler) {
@@ -397,6 +441,9 @@ async function ensureZetaOffice(
           };
         });
       } catch (err) {
+        if (settled) return;
+        settled = true;
+        abortSignal.removeEventListener('abort', onAbort);
         zetaPromise = null;
         reject(
           new Error(
@@ -421,7 +468,7 @@ export const officeConverterModules: ConverterModule[] = [
     description:
       'Konvertiert Word (DOCX/DOC/ODT/RTF), Excel (XLSX/XLS/ODS) und PowerPoint (PPTX/ODP) lokal in PDF.',
     techInfo:
-      'Unter der Haube: Mit aktiver Cross-Origin-Isolation nutzt die App LibreOffice WebAssembly (ZetaJS). Ohne COOP/COEP (z. B. im iFrame) greift für DOCX, RTF, XLSX, XLS und ODS automatisch ein sofortiger reiner JS-PDF-Export über mammoth/xlsx + pdf-lib.',
+      'Unter der Haube: Nutzt wahlweise LibreOffice WebAssembly (ZetaJS, ~53 MB einmalig) für höchste Layouttreue oder den sofortigen JS-PDF-Export (mammoth/xlsx + pdf-lib) komplett ohne Download. Bei Verbindungsproblemen schaltet DOCX/RTF/XLSX/ODS automatisch auf den Offline-JS-Modus um.',
     engineType: 'wasm',
     inputFormats: ['docx', 'doc', 'odt', 'rtf', 'xlsx', 'xls', 'ods', 'pptx', 'odp'],
     inputMimes: [
@@ -439,22 +486,42 @@ export const officeConverterModules: ConverterModule[] = [
     outputFormats: [
       { id: 'pdf', label: 'PDF-Dokument', extension: 'pdf', mimeType: 'application/pdf' },
     ],
+    options: [
+      {
+        key: 'officePdfEngine',
+        label: 'Verarbeitungs-Modus',
+        type: 'select',
+        defaultValue: 'auto',
+        forInputFormats: ['docx', 'rtf', 'xlsx', 'xls', 'ods'],
+        options: [
+          {
+            value: 'auto',
+            label: 'Automatisch (LibreOffice WASM + Offline-JS-Fallback)',
+          },
+          {
+            value: 'instant',
+            label: 'Sofort-Modus (100 % Offline JS, ohne ~53 MB WASM-Download)',
+          },
+        ],
+      },
+    ],
     warningHint:
       typeof window !== 'undefined' && !window.crossOriginIsolated
-        ? 'Ohne Cross-Origin-Isolation (z. B. im eingebetteten iFrame) nutzt Word/Excel (DOCX/RTF/XLSX/ODS) automatisch den lokalen JS-PDF-Export statt LibreOffice WASM.'
-        : 'Erfordert beim ersten Aufruf das einmalige Laden von LibreOffice WASM in den Browser-Cache.',
-    convert: async (files, _targetFormat, _options, onProgress, abortSignal) => {
+        ? 'Ohne Cross-Origin-Isolation (z. B. im eingebetteten iFrame) nutzt Word/Excel (DOCX/RTF/XLSX/ODS) automatisch den lokalen JS-PDF-Export.'
+        : 'Tipp: Für schnelle Text-/Tabellen-PDFs ohne ~53 MB WASM-Download kannst du oben den „Sofort-Modus (Offline JS)“ wählen.',
+    convert: async (files, _targetFormat, options, onProgress, abortSignal) => {
       const results: ConversionOutput[] = [];
       const canUseZeta = typeof window !== 'undefined' && window.crossOriginIsolated === true;
+      const preferInstant = options.officePdfEngine === 'instant';
 
-      if (!canUseZeta) {
+      const runJsFallbackBatch = async (reasonNote: string) => {
         for (let i = 0; i < files.length; i++) {
           throwIfAborted(abortSignal);
           const item = files[i];
           onProgress({
             percent: Math.round(15 + (i / files.length) * 75),
             stage: 'processing',
-            message: `Erzeuge lokales PDF aus ${item.name} (JS-Fallback)…`,
+            message: `Erzeuge lokales PDF aus ${item.name} (${reasonNote})…`,
           });
 
           const out = await convertOfficeFallbackToPdf(item, abortSignal);
@@ -466,14 +533,34 @@ export const officeConverterModules: ConverterModule[] = [
             size: out.blob.size,
             sourceFileName: item.name,
             sourceSize: item.size,
-            detail: out.detail,
+            detail: `${out.detail} · ${reasonNote}`,
           });
         }
         onProgress({ percent: 100, stage: 'finalizing', message: 'PDF-Export abgeschlossen.' });
         return results;
+      };
+
+      if (!canUseZeta || preferInstant) {
+        return await runJsFallbackBatch(
+          preferInstant ? 'Sofort-Modus Offline JS' : 'Lokaler JS-Fallback'
+        );
       }
 
-      const zeta = await ensureZetaOffice(onProgress, abortSignal);
+      let zeta: ZetaInstance;
+      try {
+        zeta = await ensureZetaOffice(onProgress, abortSignal);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        const allFallbackCompatible = files.every((f) =>
+          ['docx', 'rtf', 'xlsx', 'xls', 'ods'].includes(f.detectedFormat)
+        );
+        if (allFallbackCompatible) {
+          return await runJsFallbackBatch('Auto-Fallback ohne WASM');
+        }
+        throw err;
+      }
 
       for (let i = 0; i < files.length; i++) {
         throwIfAborted(abortSignal);

@@ -1,9 +1,17 @@
 // Worker-Skript für ZetaJS (LibreOffice WASM Headless PDF-Export)
-import { ZetaHelperThread } from 'zetajs/zetaHelper.js';
+// Greift direkt auf globalThis.zetajsStore zu (gesetzt durch ZetaHelperMain / zetaHelperWrapThread)
+// ohne bare npm-Imports, damit das Skript direkt aus /public/ geladen werden kann.
 
-const zHT = new ZetaHelperThread();
-const css = zHT.css;
-const thrPort = zHT.thrPort;
+const store = globalThis.zetajsStore;
+if (!store || !store.zetajs) {
+  throw new Error('zetajsStore nicht im Worker initialisiert.');
+}
+
+const zetajs = store.zetajs;
+const thrPort = zetajs.mainPort;
+const css = zetajs.uno.com.sun.star;
+const context = zetajs.getUnoComponentContext();
+const desktop = css.frame.Desktop.create(context);
 
 function getExportFilter(ext) {
   const lower = String(ext || '').toLowerCase();
@@ -23,7 +31,7 @@ thrPort.onmessage = (e) => {
       new css.beans.PropertyValue({ Name: 'ReadOnly', Value: true }),
     ];
 
-    const doc = zHT.desktop.loadComponentFromURL(
+    const doc = desktop.loadComponentFromURL(
       'file://' + inputPath,
       '_blank',
       0,
@@ -43,10 +51,16 @@ thrPort.onmessage = (e) => {
       const storeProps = [
         new css.beans.PropertyValue({ Name: 'FilterName', Value: getExportFilter(ext) }),
       ];
-      doc.storeToURL('file://' + outputPath, storeProps);
+      const storable =
+        typeof doc.storeToURL === 'function' ? doc : css.frame.XStorable.query(doc);
+      storable.storeToURL('file://' + outputPath, storeProps);
       thrPort.postMessage({ cmd: 'convert_done', jobId, outputPath });
     } finally {
-      doc.close(true);
+      if (typeof doc.close === 'function') {
+        doc.close(true);
+      } else {
+        doc.dispose();
+      }
     }
   } catch (err) {
     thrPort.postMessage({
