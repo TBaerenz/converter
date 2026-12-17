@@ -1,5 +1,5 @@
 import React from 'react';
-import { Upload } from 'lucide-react';
+import { ExternalLink, Upload } from 'lucide-react';
 
 interface HeaderProps {
   onPickFiles: () => void;
@@ -18,25 +18,35 @@ export const Header: React.FC<HeaderProps> = ({ onPickFiles }) => {
 
         <nav
           aria-label="Hauptnavigation"
-          className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600"
+          className="flex items-center gap-5 md:gap-7 text-sm font-medium text-slate-600"
         >
           <a
             href="#konverter"
-            className="whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 hover:underline underline-offset-4"
+            className="hidden md:inline-block whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 hover:underline underline-offset-4"
           >
             Konverter
           </a>
           <a
             href="#katalog"
-            className="whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 hover:underline underline-offset-4"
+            className="hidden md:inline-block whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 hover:underline underline-offset-4"
           >
             Format-Katalog
           </a>
           <a
             href="#datenschutz"
-            className="whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 hover:underline underline-offset-4"
+            className="hidden md:inline-block whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 hover:underline underline-offset-4"
           >
             Datenschutz &amp; Technik
+          </a>
+          <a
+            href="https://tbaerenz.github.io/pdftools/"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="PDF-Bearbeitungs- & Veränderungstools öffnen (pdftools)"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 text-blue-700 transition-colors hover:text-blue-900 hover:underline underline-offset-4"
+          >
+            <span>PDF-Bearbeitung</span>
+            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </a>
         </nav>
 

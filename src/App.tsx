@@ -155,8 +155,9 @@ export const App: React.FC = () => {
         {/* Hero & Smarte Dropzone */}
         <section id="konverter" className="space-y-6">
           <div className="max-w-3xl">
-            <h1 className="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl [text-wrap:balance]">
-              Dateien konvertieren — zu 100 % lokal in deinem Browser
+            <h1 className="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
+              Dateien konvertieren
+              <span className="block">zu 100 % lokal in deinem Browser</span>
             </h1>
             <p className="mt-3 text-base leading-relaxed text-slate-600">
               Keine Server-Uploads, keine Warteschlangen, voller Datenschutz. Ziehe Bilder, PDFs,
