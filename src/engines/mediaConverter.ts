@@ -56,16 +56,20 @@ async function getFFmpeg(
 
   if (canMultiThread) {
     try {
-      const mtBase = 'https://unpkg.com/@ffmpeg/core-mt@0.12.6/dist/esm';
+      const [coreAsset, wasmAsset, workerAsset] = await Promise.all([
+        import('@ffmpeg/core-mt?url'),
+        import('@ffmpeg/core-mt/wasm?url'),
+        import('@ffmpeg/core-mt/worker?url'),
+      ]);
       const coreURL = await fetchWasmAssetWithProgress(
-        `${mtBase}/ffmpeg-core.js`,
+        coreAsset.default,
         'text/javascript',
         abortSignal,
         () => {},
         120 * 1024
       );
       const wasmURL = await fetchWasmAssetWithProgress(
-        `${mtBase}/ffmpeg-core.wasm`,
+        wasmAsset.default,
         'application/wasm',
         abortSignal,
         (loadedBytes, totalBytes) => {
@@ -76,13 +80,13 @@ async function getFFmpeg(
             engineName: 'FFmpeg WebAssembly (Multi-Thread)',
             loadedBytes,
             totalBytes,
-            message: 'Lade FFmpeg Multi-Thread WASM-Kern einmalig in den Browser-Cache…',
+            message: 'Lade lokalen FFmpeg Multi-Thread WASM-Kern in den Browser-Cache…',
           });
         },
         31 * 1024 * 1024
       );
       const workerURL = await fetchWasmAssetWithProgress(
-        `${mtBase}/ffmpeg-core.worker.js`,
+        workerAsset.default,
         'text/javascript',
         abortSignal,
         () => {},
@@ -101,16 +105,19 @@ async function getFFmpeg(
   }
 
   try {
-    const stBase = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm';
+    const [coreAsset, wasmAsset] = await Promise.all([
+      import('@ffmpeg/core?url'),
+      import('@ffmpeg/core/wasm?url'),
+    ]);
     const coreURL = await fetchWasmAssetWithProgress(
-      `${stBase}/ffmpeg-core.js`,
+      coreAsset.default,
       'text/javascript',
       abortSignal,
       () => {},
       120 * 1024
     );
     const wasmURL = await fetchWasmAssetWithProgress(
-      `${stBase}/ffmpeg-core.wasm`,
+      wasmAsset.default,
       'application/wasm',
       abortSignal,
       (loadedBytes, totalBytes) => {
@@ -121,7 +128,7 @@ async function getFFmpeg(
           engineName: 'FFmpeg WebAssembly (Single-Thread)',
           loadedBytes,
           totalBytes,
-          message: 'Lade FFmpeg WASM-Kern einmalig in den Browser-Cache…',
+          message: 'Lade lokalen FFmpeg WASM-Kern in den Browser-Cache…',
         });
       },
       31 * 1024 * 1024
@@ -135,7 +142,7 @@ async function getFFmpeg(
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     throw new Error(
-      'FFmpeg WASM-Core konnte nicht geladen werden. Prüfe für das erstmalige Laden deine Netzwerkverbindung oder ob ein Blocker den WASM-Abruf verhindert.'
+      'Der lokale FFmpeg WASM-Core konnte nicht geladen werden.'
     );
   }
 }

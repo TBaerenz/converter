@@ -114,7 +114,7 @@ async function convertOfficeFallbackToPdf(
 
   if (ext === 'doc' || ext === 'pptx' || ext === 'odp') {
     throw new Error(
-      `Das Format .${ext.toUpperCase()} benötigt die vollständige LibreOffice-WASM-Engine (Cross-Origin Isolation / SharedArrayBuffer). Öffne diese App in einem eigenen Browser-Tab mit aktiven COOP/COEP-Headern oder speichere die Datei als .docx / .xlsx / .ods.`
+      `Das Format .${ext.toUpperCase()} benötigt eine lokal selbst gehostete LibreOffice-WASM-Engine (ohne externe Serververbindung nicht vorinstalliert). Speichere die Datei alternativ als .docx, .xlsx oder .ods — diese Formate werden zu 100 % lokal im Browser in PDF konvertiert.`
     );
   }
 
@@ -374,11 +374,21 @@ async function ensureZetaOffice(
           document.body.appendChild(canvas);
         }
 
+        const rawBase = ((import.meta.env.VITE_ZETAOFFICE_URL as string | undefined) || '').trim();
+        if (!rawBase) {
+          throw new Error('Keine lokale LibreOffice-WASM-Basis-URL konfiguriert.');
+        }
+        const resolvedUrl = new URL(rawBase, window.location.href);
+        if (resolvedUrl.origin !== window.location.origin) {
+          throw new Error(
+            'Externe LibreOffice-CDN-Verbindungen sind aus Datenschutzgründen deaktiviert.'
+          );
+        }
+
         const { ZetaHelperMain } = await import('zetajs/zetaHelper.js');
         if (abortSignal.aborted) return;
 
-        const customBase = (import.meta.env.VITE_ZETAOFFICE_URL as string | undefined) || '';
-        const wasmPkg = customBase ? `url:${customBase}` : 'free';
+        const wasmPkg = `url:${resolvedUrl.href}`;
         const workerPath = `${import.meta.env.BASE_URL}zeta-pdf-worker.js`;
 
         const zHM = new ZetaHelperMain(workerPath, {
@@ -468,8 +478,8 @@ export const officeConverterModules: ConverterModule[] = [
     description:
       'Konvertiert Word (DOCX/DOC/ODT/RTF), Excel (XLSX/XLS/ODS) und PowerPoint (PPTX/ODP) lokal in PDF.',
     techInfo:
-      'Unter der Haube: Nutzt wahlweise LibreOffice WebAssembly (ZetaJS, ~53 MB einmalig) für höchste Layouttreue oder den sofortigen JS-PDF-Export (mammoth/xlsx + pdf-lib) komplett ohne Download. Bei Verbindungsproblemen schaltet DOCX/RTF/XLSX/ODS automatisch auf den Offline-JS-Modus um.',
-    engineType: 'wasm',
+      'Unter der Haube: Konvertiert DOCX, RTF, XLSX, XLS und ODS zu 100 % lokal im Browser via mammoth, SheetJS und pdf-lib — komplett ohne externe Server oder CDN-Verbindungen (prüfbar per Flugmodus-Test & F12-Netzwerk-Tab).',
+    engineType: 'js',
     inputFormats: ['docx', 'doc', 'odt', 'rtf', 'xlsx', 'xls', 'ods', 'pptx', 'odp'],
     inputMimes: [
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -486,42 +496,25 @@ export const officeConverterModules: ConverterModule[] = [
     outputFormats: [
       { id: 'pdf', label: 'PDF-Dokument', extension: 'pdf', mimeType: 'application/pdf' },
     ],
-    options: [
-      {
-        key: 'officePdfEngine',
-        label: 'Verarbeitungs-Modus',
-        type: 'select',
-        defaultValue: 'auto',
-        forInputFormats: ['docx', 'rtf', 'xlsx', 'xls', 'ods'],
-        options: [
-          {
-            value: 'auto',
-            label: 'Automatisch (LibreOffice WASM + Offline-JS-Fallback)',
-          },
-          {
-            value: 'instant',
-            label: 'Sofort-Modus (100 % Offline JS, ohne ~53 MB WASM-Download)',
-          },
-        ],
-      },
-    ],
     warningHint:
-      typeof window !== 'undefined' && !window.crossOriginIsolated
-        ? 'Ohne Cross-Origin-Isolation (z. B. im eingebetteten iFrame) nutzt Word/Excel (DOCX/RTF/XLSX/ODS) automatisch den lokalen JS-PDF-Export.'
-        : 'Tipp: Für schnelle Text-/Tabellen-PDFs ohne ~53 MB WASM-Download kannst du oben den „Sofort-Modus (Offline JS)“ wählen.',
-    convert: async (files, _targetFormat, options, onProgress, abortSignal) => {
+      '100 % ohne externe Server: DOCX, RTF, XLSX, XLS und ODS werden direkt lokal im Browser in PDF konvertiert.',
+    convert: async (files, _targetFormat, _options, onProgress, abortSignal) => {
       const results: ConversionOutput[] = [];
-      const canUseZeta = typeof window !== 'undefined' && window.crossOriginIsolated === true;
-      const preferInstant = options.officePdfEngine === 'instant';
+      const customBase = ((import.meta.env.VITE_ZETAOFFICE_URL as string | undefined) || '').trim();
+      const canUseLocalZeta =
+        Boolean(customBase) &&
+        typeof window !== 'undefined' &&
+        window.crossOriginIsolated === true &&
+        new URL(customBase, window.location.href).origin === window.location.origin;
 
-      const runJsFallbackBatch = async (reasonNote: string) => {
+      const runJsBatch = async () => {
         for (let i = 0; i < files.length; i++) {
           throwIfAborted(abortSignal);
           const item = files[i];
           onProgress({
             percent: Math.round(15 + (i / files.length) * 75),
             stage: 'processing',
-            message: `Erzeuge lokales PDF aus ${item.name} (${reasonNote})…`,
+            message: `Erzeuge lokales PDF aus ${item.name}…`,
           });
 
           const out = await convertOfficeFallbackToPdf(item, abortSignal);
@@ -533,17 +526,15 @@ export const officeConverterModules: ConverterModule[] = [
             size: out.blob.size,
             sourceFileName: item.name,
             sourceSize: item.size,
-            detail: `${out.detail} · ${reasonNote}`,
+            detail: out.detail,
           });
         }
         onProgress({ percent: 100, stage: 'finalizing', message: 'PDF-Export abgeschlossen.' });
         return results;
       };
 
-      if (!canUseZeta || preferInstant) {
-        return await runJsFallbackBatch(
-          preferInstant ? 'Sofort-Modus Offline JS' : 'Lokaler JS-Fallback'
-        );
+      if (!canUseLocalZeta) {
+        return await runJsBatch();
       }
 
       let zeta: ZetaInstance;
@@ -557,7 +548,7 @@ export const officeConverterModules: ConverterModule[] = [
           ['docx', 'rtf', 'xlsx', 'xls', 'ods'].includes(f.detectedFormat)
         );
         if (allFallbackCompatible) {
-          return await runJsFallbackBatch('Auto-Fallback ohne WASM');
+          return await runJsBatch();
         }
         throw err;
       }

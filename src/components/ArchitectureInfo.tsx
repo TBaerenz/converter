@@ -22,8 +22,9 @@ export const ArchitectureInfo: React.FC = () => {
           </h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600">
             Alle Dateien werden ausschließlich im Arbeitsspeicher deines Browsers verarbeitet.
-            Es gibt keinen Upload-Server, keine Telemetrie-Skripte und keine externen Schriftarten-CDNs.
-            Erstellte Objekt-URLs werden nach dem Download oder Verwerfen sofort wieder freigegeben.
+            Es gibt keinen Upload-Server, keine Telemetrie-Skripte und keinerlei Verbindungen zu
+            externen Servern oder Schriftarten-/WASM-CDNs. Erstellte Objekt-URLs werden nach dem
+            Download oder Verwerfen sofort wieder freigegeben.
           </p>
 
           <div className="mt-6 grid gap-5 sm:grid-cols-3">

@@ -39,6 +39,8 @@ export default defineConfig({
     exclude: [
       '@ffmpeg/ffmpeg',
       '@ffmpeg/util',
+      '@ffmpeg/core',
+      '@ffmpeg/core-mt',
       '@jsquash/avif',
       '@jsquash/webp',
       '@jsquash/jpeg',
