@@ -92,6 +92,8 @@ export interface ConverterModule {
   outputFormats: FormatDefinition[];
   /** Ob mehrere Dateien gemeinsam in EIN Ergebnis zusammengeführt werden können (z. B. Bilder -> PDF) */
   supportsMultiFileMerge?: boolean;
+  /** Ob das Modul auch Ausgaben im selben Format wie die Eingabedatei zulässt (z. B. Bild drehen) */
+  allowSameFormat?: boolean;
   /** Optionale Konfigurationsfelder */
   options?: OptionField[];
   /** Hinweis z. B. bei großen Videodateien */

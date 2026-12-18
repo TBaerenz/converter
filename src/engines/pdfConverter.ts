@@ -5,6 +5,7 @@ import type {
 import type { PdfBuildRequest, PdfBuildResponse } from '../workers/pdfWorker';
 import { replaceFileExtension } from '../utils/formatBytes';
 import { runWorkerTask, throwIfAborted } from '../utils/workerClient';
+import { extractRotationParams, rotateBufferInWorker } from './imageConverter';
 
 const createPdfWorker = () =>
   new Worker(new URL('../workers/pdfWorker.ts', import.meta.url), { type: 'module' });
@@ -61,16 +62,35 @@ export const pdfConverterModules: ConverterModule[] = [
       });
 
       const pageMode = (options.pageMode === 'original' ? 'original' : 'a4') as 'original' | 'a4';
+      const rot = extractRotationParams(options);
       const images: PdfBuildRequest['images'] = [];
       const transferables: Transferable[] = [];
 
       for (const item of files) {
         throwIfAborted(abortSignal);
-        const buf = await item.file.arrayBuffer();
+        let buf = await item.file.arrayBuffer();
+        let fmt = item.detectedFormat as 'png' | 'jpg' | 'webp';
+
+        if (rot.enabled) {
+          const targetPdfImgFmt = fmt === 'jpg' ? 'jpg' : 'png';
+          const rotated = await rotateBufferInWorker({
+            buffer: buf,
+            sourceFormat: fmt,
+            targetFormat: targetPdfImgFmt,
+            angleDeg: rot.angleDeg,
+            cropMode: rot.cropMode,
+            background: rot.background === 'transparent' && targetPdfImgFmt === 'jpg' ? 'white' : rot.background,
+            quality: 92,
+            abortSignal,
+          });
+          buf = rotated.buffer;
+          fmt = targetPdfImgFmt;
+        }
+
         transferables.push(buf);
         images.push({
           buffer: buf,
-          format: item.detectedFormat as 'png' | 'jpg' | 'webp',
+          format: fmt,
           name: item.name,
         });
       }

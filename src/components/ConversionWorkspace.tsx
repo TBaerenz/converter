@@ -5,6 +5,7 @@ import {
   Cpu,
   FileCheck2,
   Play,
+  RotateCw,
   Square,
   Trash2,
   X,
@@ -20,6 +21,7 @@ import {
 import { converterRegistry, type TargetMatch } from '../registry/ConverterRegistry';
 import { formatBytes } from '../utils/formatBytes';
 import { Tooltip } from './Tooltip';
+import { ImageRotatePanel } from './ImageRotatePanel';
 
 interface ConversionWorkspaceProps {
   files: DetectedFile[];
@@ -49,12 +51,20 @@ export const ConversionWorkspace: React.FC<ConversionWorkspaceProps> = ({
   errorMessage,
   onDismissError,
 }) => {
-  const targets = useMemo(() => converterRegistry.getCommonTargetsForFiles(files), [files]);
+  const targets = useMemo(() => {
+    const raw = converterRegistry.getCommonTargetsForFiles(files);
+    const rotateIdx = raw.findIndex((t) => t.module.id === 'image-rotate');
+    if (rotateIdx > 0) {
+      return [raw[rotateIdx], ...raw.slice(0, rotateIdx), ...raw.slice(rotateIdx + 1)];
+    }
+    return raw;
+  }, [files]);
 
   const [selectedKey, setSelectedKey] = useState<string>('');
   const [options, setOptions] = useState<ConversionOptions>({});
 
   // Automatisch erstes verfügbares Zielformat wählen, wenn sich Dateien ändern
+  // („Drehen & neu speichern“ bleibt als erste Option sichtbar, öffnet sich aber erst bei Klick)
   useEffect(() => {
     if (targets.length === 0) {
       setSelectedKey('');
@@ -62,8 +72,8 @@ export const ConversionWorkspace: React.FC<ConversionWorkspaceProps> = ({
     }
     const stillValid = targets.some((t) => `${t.module.id}:${t.format.id}` === selectedKey);
     if (!stillValid) {
-      const first = targets[0];
-      setSelectedKey(`${first.module.id}:${first.format.id}`);
+      const initial = targets.find((t) => t.module.id !== 'image-rotate') ?? targets[0];
+      setSelectedKey(`${initial.module.id}:${initial.format.id}`);
     }
   }, [targets, selectedKey]);
 
@@ -74,6 +84,16 @@ export const ConversionWorkspace: React.FC<ConversionWorkspaceProps> = ({
 
   // Standardwerte für Optionen setzen, wenn aktives Modul wechselt
   useEffect(() => {
+    if (activeMatch?.module.id === 'image-rotate') {
+      setOptions({
+        rotateAngle: 0,
+        rotateCropMode: 'fit',
+        rotateBackground: 'transparent',
+        rotateOutputFormat: 'keep',
+        quality: 90,
+      });
+      return;
+    }
     if (!activeMatch?.module.options) {
       setOptions({});
       return;
@@ -256,6 +276,9 @@ export const ConversionWorkspace: React.FC<ConversionWorkspaceProps> = ({
                           : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                       }`}
                     >
+                      {match.format.id === 'rotate' && (
+                        <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
                       <span>{match.format.label}</span>
                       {match.module.supportsMultiFileMerge && files.length > 1 && (
                         <span
@@ -277,6 +300,16 @@ export const ConversionWorkspace: React.FC<ConversionWorkspaceProps> = ({
                 </p>
               )}
             </div>
+
+            {/* Interaktives Dreh-Werkzeug (nur sichtbar bei Klick auf „Drehen & neu speichern“) */}
+            {activeMatch?.module.id === 'image-rotate' && (
+              <ImageRotatePanel
+                files={files}
+                options={options}
+                onChangeOptions={setOptions}
+                disabled={isConverting}
+              />
+            )}
 
             {/* Kontextabhängige Optionen */}
             {visibleOptions.length > 0 && (
@@ -546,7 +579,13 @@ export const ConversionWorkspace: React.FC<ConversionWorkspaceProps> = ({
                   className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Play className="h-4 w-4 fill-current" aria-hidden="true" />
-                  <span>Jetzt lokal konvertieren</span>
+                  <span>
+                    {activeMatch?.module.id === 'image-rotate'
+                      ? files.length > 1
+                        ? 'Gedrehte Bilder speichern'
+                        : 'Gedrehtes Bild speichern'
+                      : 'Jetzt lokal konvertieren'}
+                  </span>
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </button>
               </div>

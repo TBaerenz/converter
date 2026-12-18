@@ -9,6 +9,7 @@ import type { ImageWorkerRequest, ImageWorkerResponse } from '../workers/imageWo
 import type { HeicWorkerRequest, HeicWorkerResponse } from '../workers/heicWorker';
 import { replaceFileExtension } from '../utils/formatBytes';
 import { runWorkerTask, throwIfAborted } from '../utils/workerClient';
+import type { RotationBackground, RotationCropMode } from '../utils/imageRotationMath';
 
 const createImageWorker = () =>
   new Worker(new URL('../workers/imageWorker.ts', import.meta.url), { type: 'module' });
@@ -18,6 +19,66 @@ const createHeicWorker = () =>
 
 function makeOutputId(prefix: string, idx: number): string {
   return `${prefix}-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export const ROTATABLE_CONVERSION_MODULES = new Set([
+  'image-raster',
+  'image-heic',
+  'image-tiff',
+  'image-svg',
+  'image-ico',
+  'pdf-from-images',
+]);
+
+export function extractRotationParams(options: ConversionOptions): {
+  enabled: boolean;
+  angleDeg: number;
+  cropMode: RotationCropMode;
+  background: RotationBackground;
+} {
+  const enabled = Boolean(options.rotateEnabled);
+  const rawAngle = Number(options.rotateAngle ?? 0);
+  const angleDeg = enabled && Number.isFinite(rawAngle) ? rawAngle : 0;
+  const cropMode: RotationCropMode = options.rotateCropMode === 'crop' ? 'crop' : 'fit';
+  const background: RotationBackground =
+    options.rotateBackground === 'white' || options.rotateBackground === 'black'
+      ? options.rotateBackground
+      : 'transparent';
+  return {
+    enabled: enabled && Math.abs(angleDeg) >= 1e-4,
+    angleDeg,
+    cropMode,
+    background,
+  };
+}
+
+export async function rotateBufferInWorker(params: {
+  buffer: ArrayBuffer;
+  sourceFormat: string;
+  targetFormat: 'png' | 'jpg' | 'webp' | 'avif' | 'bmp';
+  angleDeg: number;
+  cropMode: RotationCropMode;
+  background: RotationBackground;
+  quality: number;
+  abortSignal: AbortSignal;
+}): Promise<{ buffer: ArrayBuffer; mimeType: string; detail?: string }> {
+  const res = await runWorkerTask<ImageWorkerRequest, ImageWorkerResponse>(
+    createImageWorker,
+    {
+      id: `rotate-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      mode: 'rotate',
+      buffer: params.buffer,
+      sourceFormat: params.sourceFormat,
+      targetFormat: params.targetFormat,
+      angleDeg: params.angleDeg,
+      cropMode: params.cropMode,
+      background: params.background,
+      quality: params.quality,
+    },
+    [params.buffer],
+    params.abortSignal
+  );
+  return { buffer: res.buffer, mimeType: res.mimeType, detail: res.detail };
 }
 
 /** SVG-Abmessungen aus width/height/viewBox ermitteln und sicher auf Canvas rendern */
@@ -174,6 +235,7 @@ export const imageConverterModules: ConverterModule[] = [
       const results: ConversionOutput[] = [];
       const quality = Number(options.quality ?? 85);
       const maxWidth = Number(options.maxWidth ?? 0);
+      const rot = extractRotationParams(options);
 
       for (let i = 0; i < files.length; i++) {
         throwIfAborted(abortSignal);
@@ -195,6 +257,13 @@ export const imageConverterModules: ConverterModule[] = [
             targetFormat: targetFormat as 'png' | 'jpg' | 'webp' | 'avif' | 'bmp',
             quality,
             maxWidth,
+            ...(rot.enabled
+              ? {
+                  angleDeg: rot.angleDeg,
+                  cropMode: rot.cropMode,
+                  background: rot.background,
+                }
+              : {}),
           },
           [buf],
           abortSignal
@@ -250,6 +319,7 @@ export const imageConverterModules: ConverterModule[] = [
     convert: async (files, targetFormat, options, onProgress, abortSignal) => {
       const results: ConversionOutput[] = [];
       const quality = Number(options.quality ?? 90);
+      const rot = extractRotationParams(options);
 
       for (let i = 0; i < files.length; i++) {
         throwIfAborted(abortSignal);
@@ -264,6 +334,9 @@ export const imageConverterModules: ConverterModule[] = [
         });
 
         let blob: Blob;
+        let detail: string | undefined;
+        const decodeFormat = rot.enabled ? 'png' : (targetFormat as 'jpg' | 'png' | 'webp');
+
         try {
           const buf = await item.file.arrayBuffer();
           const res = await runWorkerTask<HeicWorkerRequest, HeicWorkerResponse>(
@@ -272,7 +345,7 @@ export const imageConverterModules: ConverterModule[] = [
               id: `heic-${i}-${Date.now()}`,
               buffer: buf,
               mimeType: item.detectedMime,
-              targetFormat: targetFormat as 'jpg' | 'png' | 'webp',
+              targetFormat: decodeFormat,
               quality,
             },
             [buf],
@@ -284,12 +357,12 @@ export const imageConverterModules: ConverterModule[] = [
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
           const { heicTo } = await import('heic-to');
           const mime =
-            targetFormat === 'png'
+            decodeFormat === 'png'
               ? 'image/png'
-              : targetFormat === 'webp'
+              : decodeFormat === 'webp'
               ? 'image/webp'
               : 'image/jpeg';
-          if (targetFormat === 'webp') {
+          if (decodeFormat === 'webp') {
             const bmp = await heicTo({ blob: item.file, type: 'bitmap' });
             const canvas = document.createElement('canvas');
             canvas.width = bmp.width;
@@ -307,9 +380,25 @@ export const imageConverterModules: ConverterModule[] = [
             blob = await heicTo({
               blob: item.file,
               type: mime,
-              quality: targetFormat === 'png' ? undefined : quality / 100,
+              quality: decodeFormat === 'png' ? undefined : quality / 100,
             });
           }
+        }
+
+        if (rot.enabled) {
+          const pngBuf = await blob.arrayBuffer();
+          const rotated = await rotateBufferInWorker({
+            buffer: pngBuf,
+            sourceFormat: 'png',
+            targetFormat: targetFormat as 'jpg' | 'png' | 'webp',
+            angleDeg: rot.angleDeg,
+            cropMode: rot.cropMode,
+            background: rot.background,
+            quality,
+            abortSignal,
+          });
+          blob = new Blob([rotated.buffer], { type: rotated.mimeType });
+          detail = rotated.detail;
         }
 
         results.push({
@@ -320,6 +409,7 @@ export const imageConverterModules: ConverterModule[] = [
           size: blob.size,
           sourceFileName: item.name,
           sourceSize: item.size,
+          detail,
         });
       }
 
@@ -358,6 +448,7 @@ export const imageConverterModules: ConverterModule[] = [
     convert: async (files, targetFormat, options, onProgress, abortSignal) => {
       const results: ConversionOutput[] = [];
       const quality = Number(options.quality ?? 90);
+      const rot = extractRotationParams(options);
 
       for (let i = 0; i < files.length; i++) {
         throwIfAborted(abortSignal);
@@ -377,6 +468,13 @@ export const imageConverterModules: ConverterModule[] = [
             buffer: buf,
             targetFormat: targetFormat as 'png' | 'jpg',
             quality,
+            ...(rot.enabled
+              ? {
+                  angleDeg: rot.angleDeg,
+                  cropMode: rot.cropMode,
+                  background: rot.background,
+                }
+              : {}),
           },
           [buf],
           abortSignal
@@ -455,6 +553,7 @@ export const imageConverterModules: ConverterModule[] = [
       const scale = Number(options.svgScale ?? 2);
       const maxWidth = Number(options.maxWidth ?? 0);
       const quality = Number(options.quality ?? 92);
+      const rot = extractRotationParams(options);
 
       for (let i = 0; i < files.length; i++) {
         throwIfAborted(abortSignal);
@@ -465,22 +564,49 @@ export const imageConverterModules: ConverterModule[] = [
           message: `Rendere SVG ${item.name}…`,
         });
 
-        const rendered = await renderSvgToRaster(
-          item.file,
-          targetFormat as 'png' | 'jpg' | 'webp',
-          { scale, maxWidth, quality },
-          abortSignal
-        );
+        let outBlob: Blob;
+        let outDetail: string | undefined;
+
+        if (rot.enabled) {
+          const renderedPng = await renderSvgToRaster(
+            item.file,
+            'png',
+            { scale, maxWidth, quality: 100 },
+            abortSignal
+          );
+          const pngBuf = await renderedPng.blob.arrayBuffer();
+          const rotated = await rotateBufferInWorker({
+            buffer: pngBuf,
+            sourceFormat: 'png',
+            targetFormat: targetFormat as 'png' | 'jpg' | 'webp',
+            angleDeg: rot.angleDeg,
+            cropMode: rot.cropMode,
+            background: rot.background,
+            quality,
+            abortSignal,
+          });
+          outBlob = new Blob([rotated.buffer], { type: rotated.mimeType });
+          outDetail = rotated.detail;
+        } else {
+          const rendered = await renderSvgToRaster(
+            item.file,
+            targetFormat as 'png' | 'jpg' | 'webp',
+            { scale, maxWidth, quality },
+            abortSignal
+          );
+          outBlob = rendered.blob;
+          outDetail = rendered.detail;
+        }
 
         results.push({
           id: makeOutputId('svg', i),
           fileName: replaceFileExtension(item.name, targetFormat),
-          mimeType: rendered.blob.type,
-          blob: rendered.blob,
-          size: rendered.blob.size,
+          mimeType: outBlob.type,
+          blob: outBlob,
+          size: outBlob.size,
           sourceFileName: item.name,
           sourceSize: item.size,
-          detail: rendered.detail,
+          detail: outDetail,
         });
       }
 
@@ -503,8 +629,9 @@ export const imageConverterModules: ConverterModule[] = [
     outputFormats: [
       { id: 'ico', label: 'ICO (Multi-Size)', extension: 'ico', mimeType: 'image/x-icon' },
     ],
-    convert: async (files, _targetFormat, _options, onProgress, abortSignal) => {
+    convert: async (files, _targetFormat, options, onProgress, abortSignal) => {
       const results: ConversionOutput[] = [];
+      const rot = extractRotationParams(options);
 
       for (let i = 0; i < files.length; i++) {
         throwIfAborted(abortSignal);
@@ -519,14 +646,34 @@ export const imageConverterModules: ConverterModule[] = [
         let detail = '16×16, 32×32, 48×48, 256×256 px';
 
         if (item.detectedFormat === 'svg') {
-          const rendered = await renderSvgToRaster(
+          const renderedPng = await renderSvgToRaster(
             item.file,
-            'ico',
+            rot.enabled ? 'png' : 'ico',
             { scale: 1, maxWidth: 512, quality: 100 },
             abortSignal
           );
-          blob = rendered.blob;
-          detail = rendered.detail;
+          if (rot.enabled) {
+            const pngBuf = await renderedPng.blob.arrayBuffer();
+            const res = await runWorkerTask<ImageWorkerRequest, ImageWorkerResponse>(
+              createImageWorker,
+              {
+                id: `ico-svg-rot-${i}-${Date.now()}`,
+                mode: 'ico',
+                buffer: pngBuf,
+                sourceFormat: 'png',
+                angleDeg: rot.angleDeg,
+                cropMode: rot.cropMode,
+                background: rot.background,
+              },
+              [pngBuf],
+              abortSignal
+            );
+            blob = new Blob([res.buffer], { type: res.mimeType });
+            detail = res.detail || detail;
+          } else {
+            blob = renderedPng.blob;
+            detail = renderedPng.detail;
+          }
         } else {
           const buf = await item.file.arrayBuffer();
           const res = await runWorkerTask<ImageWorkerRequest, ImageWorkerResponse>(
@@ -536,6 +683,13 @@ export const imageConverterModules: ConverterModule[] = [
               mode: 'ico',
               buffer: buf,
               sourceFormat: item.detectedFormat,
+              ...(rot.enabled
+                ? {
+                    angleDeg: rot.angleDeg,
+                    cropMode: rot.cropMode,
+                    background: rot.background,
+                  }
+                : {}),
             },
             [buf],
             abortSignal
@@ -690,4 +844,204 @@ export const imageConverterModules: ConverterModule[] = [
       return results;
     },
   },
+  {
+    id: 'image-rotate',
+    name: 'Bild drehen (gradgenau mit Vorschau)',
+    category: 'images',
+    description:
+      'Dreht Bilder auf 0,1° genau mit interaktiver Live-Vorschau, Raster-Hilfslinien, optionalem Begradigungs-Zuschnitt und Neuspeicherung.',
+    techInfo:
+      'Unter der Haube: Echtzeit-Canvas-Vorschau im Browser und verlustarme Transformation in voller Auflösung über OffscreenCanvas im Web Worker — vollständig lokal ohne Upload.',
+    engineType: 'native',
+    allowSameFormat: true,
+    inputFormats: ['png', 'jpg', 'webp', 'avif', 'bmp', 'svg', 'tiff', 'heic'],
+    inputMimes: [
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/avif',
+      'image/bmp',
+      'image/svg+xml',
+      'image/tiff',
+      'image/heic',
+      'image/heif',
+    ],
+    inputExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'svg', 'tif', 'tiff', 'heic', 'heif'],
+    outputFormats: [
+      {
+        id: 'rotate',
+        label: 'Drehen & neu speichern',
+        extension: 'png',
+        mimeType: 'image/png',
+      },
+    ],
+    convert: async (files, _targetFormat, options, onProgress, abortSignal) => {
+      const results: ConversionOutput[] = [];
+      const angleDeg = Number(options.rotateAngle ?? 0);
+      const cropMode = (options.rotateCropMode === 'crop' ? 'crop' : 'fit') as RotationCropMode;
+      const background = (
+        options.rotateBackground === 'white' || options.rotateBackground === 'black'
+          ? options.rotateBackground
+          : 'transparent'
+      ) as RotationBackground;
+      const outFmtOption = String(options.rotateOutputFormat ?? 'keep');
+      const quality = Number(options.quality ?? 90);
+
+      for (let i = 0; i < files.length; i++) {
+        throwIfAborted(abortSignal);
+        const item = files[i];
+        onProgress({
+          percent: Math.round((i / files.length) * 85) + 10,
+          stage: item.detectedFormat === 'heic' ? 'loading-engine' : 'processing',
+          message: `Drehe ${item.name} um ${angleDeg.toLocaleString('de-DE')}° (${i + 1}/${files.length})…`,
+        });
+
+        let resolvedTarget: 'png' | 'jpg' | 'webp' | 'avif' | 'bmp';
+        if (outFmtOption === 'keep') {
+          if (['png', 'jpg', 'webp', 'avif', 'bmp'].includes(item.detectedFormat)) {
+            resolvedTarget = item.detectedFormat as 'png' | 'jpg' | 'webp' | 'avif' | 'bmp';
+          } else {
+            resolvedTarget = 'png';
+          }
+        } else {
+          resolvedTarget = outFmtOption as 'png' | 'jpg' | 'webp' | 'avif' | 'bmp';
+        }
+
+        let sourceBuffer: ArrayBuffer;
+        let workerSourceFormat = item.detectedFormat;
+
+        if (item.detectedFormat === 'svg') {
+          const rendered = await renderSvgToRaster(
+            item.file,
+            'png',
+            { scale: 2, maxWidth: 0, quality: 100 },
+            abortSignal
+          );
+          sourceBuffer = await rendered.blob.arrayBuffer();
+          workerSourceFormat = 'png';
+        } else if (item.detectedFormat === 'heic') {
+          const { heicTo } = await import('heic-to');
+          const pngBlob = await heicTo({ blob: item.file, type: 'image/png' });
+          sourceBuffer = await pngBlob.arrayBuffer();
+          workerSourceFormat = 'png';
+        } else {
+          sourceBuffer = await item.file.arrayBuffer();
+        }
+
+        const res = await runWorkerTask<ImageWorkerRequest, ImageWorkerResponse>(
+          createImageWorker,
+          {
+            id: `rotate-${i}-${Date.now()}`,
+            mode: 'rotate',
+            buffer: sourceBuffer,
+            sourceFormat: workerSourceFormat,
+            targetFormat: resolvedTarget,
+            angleDeg,
+            cropMode,
+            background,
+            quality,
+          },
+          [sourceBuffer],
+          abortSignal
+        );
+
+        const blob = new Blob([res.buffer], { type: res.mimeType });
+        const lastDot = item.name.lastIndexOf('.');
+        const baseName = lastDot > 0 ? item.name.slice(0, lastDot) : item.name;
+        const newFileName = `${baseName}-gedreht.${resolvedTarget}`;
+
+        results.push({
+          id: makeOutputId('rotate', i),
+          fileName: newFileName,
+          mimeType: res.mimeType,
+          blob,
+          size: blob.size,
+          sourceFileName: item.name,
+          sourceSize: item.size,
+          detail: res.detail,
+        });
+      }
+
+      onProgress({ percent: 100, stage: 'finalizing', message: 'Bilddrehung abgeschlossen.' });
+      return results;
+    },
+  },
 ];
+
+/** Dekodiert beliebige unterstützte Bilddateien in ein skaliertes Canvas-Element für schnelle Live-Vorschau */
+export async function decodeImageFileForPreview(
+  item: DetectedFile,
+  maxPreviewDim = 900
+): Promise<{ canvas: HTMLCanvasElement; naturalWidth: number; naturalHeight: number }> {
+  let bitmap: ImageBitmap | null = null;
+
+  if (item.detectedFormat === 'tiff') {
+    const buf = await item.file.arrayBuffer();
+    const res = await runWorkerTask<ImageWorkerRequest, ImageWorkerResponse>(
+      createImageWorker,
+      {
+        id: `preview-tiff-${Date.now()}`,
+        mode: 'tiff',
+        buffer: buf,
+        targetFormat: 'png',
+        quality: 90,
+      },
+      [buf],
+      new AbortController().signal
+    );
+    bitmap = await createImageBitmap(new Blob([res.buffer], { type: 'image/png' }));
+  } else if (item.detectedFormat === 'heic') {
+    const { heicTo } = await import('heic-to');
+    bitmap = await heicTo({ blob: item.file, type: 'bitmap' });
+  } else if (item.detectedFormat === 'svg') {
+    const rendered = await renderSvgToRaster(
+      item.file,
+      'png',
+      { scale: 2, maxWidth: 0, quality: 100 },
+      new AbortController().signal
+    );
+    bitmap = await createImageBitmap(rendered.blob);
+  } else {
+    try {
+      bitmap = await createImageBitmap(item.file);
+    } catch {
+      const buf = await item.file.arrayBuffer();
+      const res = await runWorkerTask<ImageWorkerRequest, ImageWorkerResponse>(
+        createImageWorker,
+        {
+          id: `preview-dec-${Date.now()}`,
+          mode: 'raster',
+          buffer: buf,
+          sourceFormat: item.detectedFormat,
+          targetFormat: 'png',
+          quality: 90,
+          maxWidth: maxPreviewDim,
+        },
+        [buf],
+        new AbortController().signal
+      );
+      bitmap = await createImageBitmap(new Blob([res.buffer], { type: 'image/png' }));
+    }
+  }
+
+  try {
+    const naturalWidth = bitmap.width;
+    const naturalHeight = bitmap.height;
+    const scale = Math.min(1, maxPreviewDim / Math.max(naturalWidth, naturalHeight));
+    const drawW = Math.max(1, Math.round(naturalWidth * scale));
+    const drawH = Math.max(1, Math.round(naturalHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = drawW;
+    canvas.height = drawH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas-Kontext nicht verfügbar.');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, drawW, drawH);
+
+    return { canvas, naturalWidth, naturalHeight };
+  } finally {
+    bitmap.close();
+  }
+}

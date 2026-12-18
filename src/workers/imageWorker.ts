@@ -1,5 +1,12 @@
 /// <reference lib="webworker" />
 
+import {
+  computeRotatedDimensions,
+  getExactCosSin,
+  type RotationBackground,
+  type RotationCropMode,
+} from '../utils/imageRotationMath';
+
 export type ImageWorkerRequest =
   | {
       id: string;
@@ -9,6 +16,20 @@ export type ImageWorkerRequest =
       targetFormat: 'png' | 'jpg' | 'webp' | 'avif' | 'bmp';
       quality: number; // 10..100
       maxWidth?: number; // 0 = original
+      angleDeg?: number;
+      cropMode?: RotationCropMode;
+      background?: RotationBackground;
+    }
+  | {
+      id: string;
+      mode: 'rotate';
+      buffer: ArrayBuffer;
+      sourceFormat: string;
+      targetFormat: 'png' | 'jpg' | 'webp' | 'avif' | 'bmp';
+      angleDeg: number;
+      cropMode: RotationCropMode;
+      background: RotationBackground;
+      quality: number;
     }
   | {
       id: string;
@@ -16,12 +37,18 @@ export type ImageWorkerRequest =
       buffer: ArrayBuffer;
       targetFormat: 'png' | 'jpg';
       quality: number;
+      angleDeg?: number;
+      cropMode?: RotationCropMode;
+      background?: RotationBackground;
     }
   | {
       id: string;
       mode: 'ico';
       buffer: ArrayBuffer;
       sourceFormat: string;
+      angleDeg?: number;
+      cropMode?: RotationCropMode;
+      background?: RotationBackground;
     };
 
 export type ImageWorkerResponse =
@@ -112,6 +139,17 @@ function buildMultiSizeIco(pngFrames: Array<{ size: number; data: Uint8Array }>)
 }
 
 async function decodeToImageData(buffer: ArrayBuffer, sourceFormat: string): Promise<ImageData> {
+  if (sourceFormat === 'tiff') {
+    const UTIF = (await import('utif')).default;
+    const ifds = UTIF.decode(buffer);
+    if (!ifds || ifds.length === 0) {
+      throw new Error('Keine gültigen TIFF-Bilddaten gefunden.');
+    }
+    UTIF.decodeImage(buffer, ifds[0]);
+    const rgba = UTIF.toRGBA8(ifds[0]);
+    return new ImageData(new Uint8ClampedArray(rgba), ifds[0].width, ifds[0].height);
+  }
+
   const blob = new Blob([buffer], { type: MIME_MAP[sourceFormat] ?? 'application/octet-stream' });
 
   try {
@@ -143,6 +181,52 @@ async function decodeToImageData(buffer: ArrayBuffer, sourceFormat: string): Pro
     }
     throw new Error('Die Bilddatei ist beschädigt oder nutzt ein nicht unterstütztes Unterformat.');
   }
+}
+
+function rotateImageData(
+  imageData: ImageData,
+  angleDeg: number | undefined,
+  cropMode: RotationCropMode = 'fit',
+  background: RotationBackground = 'transparent',
+  targetFormat = 'png'
+): ImageData {
+  if (angleDeg === undefined || !Number.isFinite(angleDeg) || Math.abs(angleDeg) < 1e-4) {
+    return imageData;
+  }
+
+  const srcCanvas = new OffscreenCanvas(imageData.width, imageData.height);
+  srcCanvas.getContext('2d')!.putImageData(imageData, 0, 0);
+
+  const { outWidth, outHeight } = computeRotatedDimensions(
+    imageData.width,
+    imageData.height,
+    angleDeg,
+    cropMode
+  );
+  const { rad } = getExactCosSin(angleDeg);
+
+  const dstCanvas = new OffscreenCanvas(outWidth, outHeight);
+  const ctx = dstCanvas.getContext('2d');
+  if (!ctx) throw new Error('OffscreenCanvas-Kontext nicht verfügbar.');
+
+  const effectiveBg =
+    targetFormat === 'jpg' && background === 'transparent' ? 'white' : background;
+
+  if (effectiveBg === 'white') {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, outWidth, outHeight);
+  } else if (effectiveBg === 'black') {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, outWidth, outHeight);
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.translate(outWidth / 2, outHeight / 2);
+  ctx.rotate(rad);
+  ctx.drawImage(srcCanvas, -imageData.width / 2, -imageData.height / 2);
+
+  return ctx.getImageData(0, 0, outWidth, outHeight);
 }
 
 function resizeImageDataIfNeeded(imageData: ImageData, maxWidth?: number): ImageData {
@@ -239,14 +323,51 @@ self.onmessage = async (event: MessageEvent<ImageWorkerRequest>) => {
   try {
     if (req.mode === 'raster') {
       const decoded = await decodeToImageData(req.buffer, req.sourceFormat);
-      const resized = resizeImageDataIfNeeded(decoded, req.maxWidth);
+      const rotated = rotateImageData(
+        decoded,
+        req.angleDeg,
+        req.cropMode ?? 'fit',
+        req.background ?? 'transparent',
+        req.targetFormat
+      );
+      const resized = resizeImageDataIfNeeded(rotated, req.maxWidth);
       const encoded = await encodeImageData(resized, req.targetFormat, req.quality);
+      const hasAngle =
+        req.angleDeg !== undefined && Number.isFinite(req.angleDeg) && Math.abs(req.angleDeg) >= 1e-4;
+      const angleFormatted = hasAngle
+        ? (Math.round(req.angleDeg! * 10) / 10).toLocaleString('de-DE')
+        : '';
       const resp: ImageWorkerResponse = {
         id: req.id,
         ok: true,
         buffer: encoded,
         mimeType: MIME_MAP[req.targetFormat],
-        detail: `${resized.width} × ${resized.height} px`,
+        detail: hasAngle
+          ? `${angleFormatted}° gedreht · ${resized.width} × ${resized.height} px`
+          : `${resized.width} × ${resized.height} px`,
+      };
+      self.postMessage(resp, [encoded]);
+      return;
+    }
+
+    if (req.mode === 'rotate') {
+      const decoded = await decodeToImageData(req.buffer, req.sourceFormat);
+      const rotatedData = rotateImageData(
+        decoded,
+        req.angleDeg,
+        req.cropMode,
+        req.background,
+        req.targetFormat
+      );
+      const encoded = await encodeImageData(rotatedData, req.targetFormat, req.quality);
+      const angleFormatted = (Math.round(req.angleDeg * 10) / 10).toLocaleString('de-DE');
+
+      const resp: ImageWorkerResponse = {
+        id: req.id,
+        ok: true,
+        buffer: encoded,
+        mimeType: MIME_MAP[req.targetFormat],
+        detail: `${angleFormatted}° gedreht · ${rotatedData.width} × ${rotatedData.height} px`,
       };
       self.postMessage(resp, [encoded]);
       return;
@@ -263,13 +384,27 @@ self.onmessage = async (event: MessageEvent<ImageWorkerRequest>) => {
       const width = ifds[0].width;
       const height = ifds[0].height;
       const imageData = new ImageData(new Uint8ClampedArray(rgba), width, height);
-      const encoded = await encodeImageData(imageData, req.targetFormat, req.quality);
+      const rotated = rotateImageData(
+        imageData,
+        req.angleDeg,
+        req.cropMode ?? 'fit',
+        req.background ?? 'transparent',
+        req.targetFormat
+      );
+      const encoded = await encodeImageData(rotated, req.targetFormat, req.quality);
+      const hasAngle =
+        req.angleDeg !== undefined && Number.isFinite(req.angleDeg) && Math.abs(req.angleDeg) >= 1e-4;
+      const angleFormatted = hasAngle
+        ? (Math.round(req.angleDeg! * 10) / 10).toLocaleString('de-DE')
+        : '';
       const resp: ImageWorkerResponse = {
         id: req.id,
         ok: true,
         buffer: encoded,
         mimeType: MIME_MAP[req.targetFormat],
-        detail: `${width} × ${height} px`,
+        detail: hasAngle
+          ? `${angleFormatted}° gedreht · ${rotated.width} × ${rotated.height} px`
+          : `${rotated.width} × ${rotated.height} px`,
       };
       self.postMessage(resp, [encoded]);
       return;
@@ -277,8 +412,15 @@ self.onmessage = async (event: MessageEvent<ImageWorkerRequest>) => {
 
     if (req.mode === 'ico') {
       const decoded = await decodeToImageData(req.buffer, req.sourceFormat);
-      const srcCanvas = new OffscreenCanvas(decoded.width, decoded.height);
-      srcCanvas.getContext('2d')!.putImageData(decoded, 0, 0);
+      const rotated = rotateImageData(
+        decoded,
+        req.angleDeg,
+        req.cropMode ?? 'fit',
+        req.background ?? 'transparent',
+        'png'
+      );
+      const srcCanvas = new OffscreenCanvas(rotated.width, rotated.height);
+      srcCanvas.getContext('2d')!.putImageData(rotated, 0, 0);
 
       const sizes = [16, 32, 48, 256];
       const frames: Array<{ size: number; data: Uint8Array }> = [];
@@ -290,9 +432,9 @@ self.onmessage = async (event: MessageEvent<ImageWorkerRequest>) => {
         ctx.imageSmoothingQuality = 'high';
 
         // Zentriert einpassen (Contain), falls nicht quadratisch
-        const ratio = Math.min(size / decoded.width, size / decoded.height);
-        const drawW = Math.max(1, Math.round(decoded.width * ratio));
-        const drawH = Math.max(1, Math.round(decoded.height * ratio));
+        const ratio = Math.min(size / rotated.width, size / rotated.height);
+        const drawW = Math.max(1, Math.round(rotated.width * ratio));
+        const drawH = Math.max(1, Math.round(rotated.height * ratio));
         const dx = Math.floor((size - drawW) / 2);
         const dy = Math.floor((size - drawH) / 2);
         ctx.drawImage(srcCanvas, dx, dy, drawW, drawH);
@@ -303,12 +445,19 @@ self.onmessage = async (event: MessageEvent<ImageWorkerRequest>) => {
       }
 
       const icoBuffer = buildMultiSizeIco(frames);
+      const hasAngle =
+        req.angleDeg !== undefined && Number.isFinite(req.angleDeg) && Math.abs(req.angleDeg) >= 1e-4;
+      const angleFormatted = hasAngle
+        ? (Math.round(req.angleDeg! * 10) / 10).toLocaleString('de-DE')
+        : '';
       const resp: ImageWorkerResponse = {
         id: req.id,
         ok: true,
         buffer: icoBuffer,
         mimeType: 'image/x-icon',
-        detail: 'Multi-Size ICO (16, 32, 48, 256 px)',
+        detail: hasAngle
+          ? `${angleFormatted}° gedreht · Multi-Size ICO (16, 32, 48, 256 px)`
+          : 'Multi-Size ICO (16, 32, 48, 256 px)',
       };
       self.postMessage(resp, [icoBuffer]);
       return;

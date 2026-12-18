@@ -46,7 +46,7 @@ class ConverterRegistryImpl {
     for (const mod of this.modules) {
       if (!mod.inputFormats.includes(file.detectedFormat)) continue;
       for (const fmt of mod.outputFormats) {
-        if (fmt.id === file.detectedFormat) continue;
+        if (!mod.allowSameFormat && fmt.id === file.detectedFormat) continue;
         const key = `${mod.id}:${fmt.id}`;
         if (!seen.has(key)) {
           seen.add(key);
